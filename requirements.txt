@@ -4,3 +4,5 @@ requests
 APScheduler<4
 SQLAlchemy>=2
 psycopg[binary]
+dash
+pandas

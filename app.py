@@ -16,7 +16,7 @@ log = logging.getLogger("kolektor")
 DB_URL = os.getenv("DATABASE_URL", "sqlite:///lora.db")
 DB_URL = DB_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 TOKEN = os.environ["WEBHOOK_TOKEN"]
-STATION = os.getenv("IMGW_STATION_ID", "12250")  # 12250 = Toruń
+STATIONS = [x.strip() for x in os.getenv("IMGW_STATION_ID", "12250").split(",")]
 APP_ID = os.getenv("TTN_APP_ID")
 API_KEY = os.getenv("TTN_API_KEY")
 
@@ -31,6 +31,9 @@ SCHEMA = [
         device_id TEXT, session_id TEXT, f_cnt BIGINT, gateway_id TEXT,
         rssi REAL, snr REAL,
         PRIMARY KEY (device_id, session_id, f_cnt, gateway_id))""",
+    """CREATE TABLE IF NOT EXISTS measurements (
+        device_id TEXT, received_at TIMESTAMPTZ, name TEXT, value DOUBLE PRECISION,
+        PRIMARY KEY (device_id, received_at, name))""",
     """CREATE TABLE IF NOT EXISTS imgw (
         station_id TEXT, measured_at TIMESTAMPTZ, temperature REAL,
         humidity REAL, pressure REAL, wind REAL, rain REAL,
@@ -41,7 +44,7 @@ with engine.begin() as con:
         con.execute(text(statement))
     if engine.dialect.name == "postgresql":
         # Blokuje dostęp do tabel przez publiczne API Supabase.
-        for table in ("uplinks", "rx", "imgw"):
+        for table in ("uplinks", "rx", "imgw", "measurements"):
             con.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
 
 
@@ -52,48 +55,81 @@ def number(value):
         return None
 
 
-def save_uplink(msg):
+def extract(up):
+    """Zwraca (bateria %, {nazwa: wartość}) z decoded_payload."""
+    dec = up.get("decoded_payload") or {}
+    m = {k: float(v) for k, v in dec.items()
+         if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    for block in dec.get("messages") or []:  # format SenseCAP
+        for item in block if isinstance(block, list) else [block]:
+            v = item.get("measurementValue") if isinstance(item, dict) else None
+            if isinstance(v, (int, float)):
+                m[item["type"].lower().replace(" ", "_")] = float(v)
+    last = number((up.get("last_battery_percentage") or {}).get("value"))
+    return m.get("battery", last), m
+
+
+def _save(con, msg):
     up = msg.get("uplink_message")
     if not up:
         return
-    decoded = up.get("decoded_payload") or {}
-    battery = next((number(decoded[k]) for k in
-                    ("battery", "BatV", "battery_voltage", "vbat") if k in decoded), None)
-    key = {
-        "device_id": msg["end_device_ids"]["device_id"],
-        "session_id": up.get("session_key_id", ""),
-        "f_cnt": up.get("f_cnt", 0),  # TTN pomija pole równe 0
-    }
+    battery, meas = extract(up)
+    key = {"device_id": msg["end_device_ids"]["device_id"],
+           "session_id": up.get("session_key_id", ""),
+           "f_cnt": up.get("f_cnt", 0)}  # TTN pomija pole równe 0
+    when = msg.get("received_at") or up.get("received_at")
     lora = up.get("settings", {}).get("data_rate", {}).get("lora", {})
-    with engine.begin() as con:
-        con.execute(text("""INSERT INTO uplinks VALUES (:device_id, :session_id,
-            :f_cnt, :received_at, :sf, :battery, :decoded, :raw)
+    con.execute(text("""INSERT INTO uplinks (device_id, session_id, f_cnt,
+        received_at, sf, battery, decoded, raw) VALUES (:device_id, :session_id,
+        :f_cnt, :t, :sf, :battery, :decoded, :raw)
+        ON CONFLICT (device_id, session_id, f_cnt)
+        DO UPDATE SET battery = EXCLUDED.battery"""),
+        {**key, "t": when, "sf": lora.get("spreading_factor"), "battery": battery,
+         "decoded": json.dumps(up.get("decoded_payload") or {}),
+         "raw": json.dumps(msg)})
+    for r in up.get("rx_metadata", []):
+        con.execute(text("""INSERT INTO rx VALUES (:device_id, :session_id, :f_cnt,
+            :gw, :rssi, :snr) ON CONFLICT DO NOTHING"""),
+            {**key, "gw": r.get("gateway_ids", {}).get("gateway_id", "?"),
+             "rssi": r.get("rssi"), "snr": r.get("snr", 0)})
+    for name, value in meas.items():
+        con.execute(text("""INSERT INTO measurements VALUES (:d, :t, :n, :v)
             ON CONFLICT DO NOTHING"""),
-            {**key, "received_at": msg.get("received_at") or up.get("received_at"),
-             "sf": lora.get("spreading_factor"), "battery": battery,
-             "decoded": json.dumps(decoded), "raw": json.dumps(msg)})
-        for r in up.get("rx_metadata", []):
-            con.execute(text("""INSERT INTO rx VALUES (:device_id, :session_id,
-                :f_cnt, :gateway_id, :rssi, :snr) ON CONFLICT DO NOTHING"""),
-                {**key, "gateway_id": r.get("gateway_ids", {}).get("gateway_id", "?"),
-                 "rssi": r.get("rssi"), "snr": r.get("snr", 0)})
+            {"d": key["device_id"], "t": when, "n": name, "v": value})
+
+
+def save_uplink(msg):
+    with engine.begin() as con:
+        _save(con, msg)
+
+
+def rebuild():
+    """Jednorazowo uzupełnia measurements i baterię ze starych ramek (z raw)."""
+    with engine.begin() as con:
+        need = con.execute(text("""SELECT (SELECT MIN(received_at) FROM uplinks) <
+            COALESCE((SELECT MIN(received_at) FROM measurements), '9999-01-01')""")).scalar()
+        if need:
+            for raw in con.execute(text("SELECT raw FROM uplinks")).scalars().all():
+                _save(con, json.loads(raw))
+            log.info("Przebudowano measurements")
 
 
 def fetch_imgw():
-    resp = requests.get(
-        f"https://danepubliczne.imgw.pl/api/data/synop/id/{STATION}", timeout=30)
-    resp.raise_for_status()
-    d = resp.json()
-    measured = f"{d['data_pomiaru']}T{int(d['godzina_pomiaru']):02d}:00:00+00:00"
-    with engine.begin() as con:
-        con.execute(text("""INSERT INTO imgw VALUES (:s, :t, :temp, :hum, :pres,
-            :wind, :rain) ON CONFLICT DO NOTHING"""),
-            {"s": STATION, "t": measured, "temp": number(d.get("temperatura")),
-             "hum": number(d.get("wilgotnosc_wzgledna")),
-             "pres": number(d.get("cisnienie")),
-             "wind": number(d.get("predkosc_wiatru")),
-             "rain": number(d.get("suma_opadu"))})
-    log.info("IMGW: %s", measured)
+    for station in STATIONS:
+        resp = requests.get(
+            f"https://danepubliczne.imgw.pl/api/data/synop/id/{station}", timeout=30)
+        resp.raise_for_status()
+        d = resp.json()
+        measured = f"{d['data_pomiaru']}T{int(d['godzina_pomiaru']):02d}:00:00+00:00"
+        with engine.begin() as con:
+            con.execute(text("""INSERT INTO imgw VALUES (:s, :t, :temp, :hum, :pres,
+                :wind, :rain) ON CONFLICT DO NOTHING"""),
+                {"s": station, "t": measured, "temp": number(d.get("temperatura")),
+                 "hum": number(d.get("wilgotnosc_wzgledna")),
+                 "pres": number(d.get("cisnienie")),
+                 "wind": number(d.get("predkosc_wiatru")),
+                 "rain": number(d.get("suma_opadu"))})
+        log.info("IMGW %s: %s", station, measured)
 
 
 def backfill():
@@ -141,5 +177,9 @@ def health():
 scheduler = BackgroundScheduler(timezone="UTC")
 now = datetime.now(timezone.utc)
 scheduler.add_job(fetch_imgw, "interval", minutes=20, next_run_time=now)
+scheduler.add_job(rebuild, next_run_time=now)
 scheduler.add_job(backfill, "interval", hours=6, next_run_time=now)
 scheduler.start()
+
+from dashboard import init  # noqa: E402
+init(app, engine)
