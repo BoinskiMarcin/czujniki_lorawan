@@ -6,3 +6,5 @@ SQLAlchemy>=2
 psycopg[binary]
 dash
 pandas
+dash-bootstrap-components
+tzdata

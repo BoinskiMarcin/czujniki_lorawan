@@ -1,18 +1,32 @@
-"""Pulpit Dash: szeregi czasowe, stan węzłów, łącze radiowe."""
+"""Pulpit Dash + Bootstrap: przegląd, szeregi czasowe, łącze radiowe; motyw jasny/ciemny."""
+import dash_bootstrap_components as dbc
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, dash_table, dcc, html
+from dash import Dash, Input, Output, State, dcc, html
+from plotly.subplots import make_subplots
 from sqlalchemy import text
 
-REF = {"temperature": "temperature", "air_temperature": "temperature",
-       "humidity": "humidity"}  # pomiar czujnika -> kolumna IMGW
-RANGES = [{"label": "24 h", "value": "24"}, {"label": "7 dni", "value": "168"},
-          {"label": "Całość", "value": "all"}]
+HIDDEN = {"sensecap-tracker"}  # zbieramy, ale nie pokazujemy
+TZ = "Europe/Warsaw"
+METRICS = {"temperature": ("Temperatura", "°C"), "humidity": ("Wilgotność", "%"),
+           "battery": ("Bateria", "%")}
+RANGES = [("24 h", "24"), ("7 dni", "168"), ("Całość", "all")]
+PALETTE = px.colors.qualitative.D3
+GAP = pd.Timedelta(minutes=25)  # dłuższa przerwa = przerwa na wykresie
+
+
+def btns(id, options, value, multi=False, wrap=False):
+    cls = dbc.Checklist if multi else dbc.RadioItems
+    return cls(id=id, options=[{"label": l, "value": v} for l, v in options], value=value,
+               className="d-flex flex-wrap gap-1" if wrap else "btn-group",
+               inputClassName="btn-check", labelClassName="btn btn-outline-primary btn-sm",
+               labelCheckedClassName="active")
 
 
 def init(server, engine):
-    app = Dash(__name__, server=server, url_base_pathname="/")
+    app = Dash(__name__, server=server, url_base_pathname="/", title="Sieć LoRaWAN",
+               external_stylesheets=[dbc.themes.BOOTSTRAP])
 
     def q(sql, **params):
         df = pd.read_sql(text(sql), engine, params=params)
@@ -21,67 +35,209 @@ def init(server, engine):
                 df[c] = pd.to_datetime(df[c], utc=True, format="ISO8601")
         return df
 
-    def trim(df, col, rng):
+    def trim(df, rng):
+        col = "received_at" if "received_at" in df else "measured_at"
         if rng == "all":
             return df
         return df[df[col] >= pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=int(rng))]
 
-    def nodes_table():
+    def all_devices():
+        d = q("SELECT DISTINCT device_id FROM uplinks ORDER BY 1").device_id
+        return [x for x in d if x not in HIDDEN]
+
+    def style(fig, theme, height):
+        return fig.update_layout(
+            template="plotly_dark" if theme == "dark" else "plotly_white",
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=height,
+            margin=dict(t=40, r=10, l=10, b=10), hovermode="x unified",
+            legend=dict(orientation="h", y=1.12))
+
+    def card(title, value, sub=""):
+        return dbc.Col(dbc.Card(dbc.CardBody([
+            html.Div(title, className="text-body-secondary small"),
+            html.Div(value, className="fs-2 fw-semibold"),
+            html.Div(sub, className="text-body-secondary small")])), xs=6, md=3, className="mb-3")
+
+    def badge(label, level):
+        return dbc.Badge(label, color=level, pill=True, className="fs-6 fw-normal")
+
+    # ---------- Przegląd ----------
+    def overview():
         u = q("SELECT device_id, session_id, f_cnt, received_at, battery FROM uplinks")
+        u = u[~u.device_id.isin(HIDDEN)]
         now, rows = pd.Timestamp.now(tz="UTC"), []
         for dev, g in u.groupby("device_id"):
             day = g[g.received_at >= now - pd.Timedelta(hours=24)]
-            expected = day.groupby("session_id").f_cnt.agg(lambda s: s.max() - s.min() + 1).sum()
+            exp = day.groupby("session_id").f_cnt.agg(lambda s: s.max() - s.min() + 1).sum()
             bat = g.sort_values("received_at").battery.dropna()
-            rows.append({"urządzenie": dev,
-                         "ostatni uplink (UTC)": g.received_at.max().strftime("%Y-%m-%d %H:%M"),
-                         "minut temu": int((now - g.received_at.max()).total_seconds() // 60),
-                         "PDR 24 h [%]": round(100 * len(day) / expected, 1) if expected else None,
-                         "ramek 24 h": len(day),
-                         "bateria [%]": round(bat.iloc[-1], 1) if len(bat) else None})
-        return dash_table.DataTable(rows, style_cell={"textAlign": "left", "padding": "4px 10px"})
+            rows.append(dict(dev=dev, last=g.received_at.max(),
+                             age=(now - g.received_at.max()).total_seconds() / 60,
+                             pdr=100 * len(day) / exp if exp else None,
+                             bat=bat.iloc[-1] if len(bat) else None))
+        if not rows:
+            return dbc.Alert("Brak danych.", color="secondary")
+        pdrs = pd.Series([r["pdr"] for r in rows]).dropna()
+        out = q("SELECT measured_at, temperature FROM imgw ORDER BY 1 DESC LIMIT 1")
+        active = sum(r["age"] < 30 for r in rows)
+        last = max(r["last"] for r in rows).tz_convert(TZ).strftime("%H:%M")
+        cards = dbc.Row([
+            card("Aktywne węzły", f"{active} / {len(rows)}", "ostatni uplink < 30 min"),
+            card("Mediana PDR (24 h)", f"{pdrs.median():.1f} %" if len(pdrs) else "–"),
+            card("Temperatura (IMGW)", f"{out.temperature[0]:.1f} °C" if len(out) else "–",
+                 "stacja synoptyczna, kilkadziesiąt km stąd"),
+            card("Ostatni uplink", last, "czas lokalny")])
+        body = []
+        for r in rows:
+            age = r["age"]
+            fresh = "success" if age < 15 else "warning" if age < 60 else "danger"
+            age_txt = f"{age:.0f} min" if age < 60 else f"{age // 60:.0f} h {age % 60:.0f} min"
+            pdr = r["pdr"]
+            bat = r["bat"]
+            body.append(html.Tr([
+                html.Td(r["dev"], className="fw-semibold"),
+                html.Td(r["last"].tz_convert(TZ).strftime("%d.%m %H:%M")),
+                html.Td(badge(age_txt, fresh)),
+                html.Td(badge("–" if pdr is None else f"{pdr:.1f} %", "secondary" if pdr is None
+                              else "success" if pdr >= 99 else "warning" if pdr >= 95 else "danger")),
+                html.Td(badge("–" if bat is None else f"{bat:.0f} %", "secondary" if bat is None
+                              else "success" if bat >= 50 else "warning" if bat >= 20 else "danger"))]))
+        head = html.Thead(html.Tr([html.Th(h) for h in
+                                   ("Urządzenie", "Ostatni uplink", "Świeżość", "PDR 24 h", "Bateria")]))
+        return [cards, dbc.Card(dbc.CardBody(dbc.Table([head, html.Tbody(body)], hover=True,
+                                                       responsive=True, className="mb-0 align-middle")))]
 
+    # ---------- Szeregi czasowe ----------
+    def trace(d, name, color, hourly, metric):
+        d = d.sort_values("received_at")
+        if hourly:
+            d = d.set_index("received_at").value.resample("1h").mean().reset_index()
+        elif metric != "battery":
+            gap = d[d.received_at.diff() > GAP].copy()
+            gap["received_at"] -= pd.Timedelta(seconds=1)
+            gap["value"] = float("nan")
+            d = pd.concat([d, gap]).sort_values("received_at")
+        return go.Scatter(x=d.received_at.dt.tz_convert(TZ), y=d.value, name=name, connectgaps=False,
+                          mode="lines+markers" if metric == "battery" else "lines",
+                          line=dict(color=color, width=1.8), legendgroup=name)
+
+    def series(theme, rng, metric, mode, hourly, sel, colors):
+        if not sel:
+            return dbc.Alert("Wybierz co najmniej jeden czujnik.", color="info")
+        label, unit = METRICS[metric]
+        if metric == "battery":
+            df = q("SELECT device_id, received_at, battery AS value FROM uplinks WHERE battery IS NOT NULL")
+        else:
+            df = q("SELECT device_id, received_at, value FROM measurements WHERE name=:n", n=metric)
+        df = trim(df[df.device_id.isin(sel)], rng)
+        if df.empty:
+            return dbc.Alert("Brak danych w wybranym zakresie.", color="info")
+        ref = None
+        if metric != "battery":
+            st = q("SELECT station_id FROM imgw LIMIT 1")
+            if len(st):
+                ref = trim(q(f"SELECT measured_at, {metric} AS value FROM imgw WHERE station_id=:s ORDER BY 1",
+                             s=st.station_id[0]), rng)
+                ref = ref.rename(columns={"measured_at": "received_at"})
+                ref_name = f"IMGW {st.station_id[0]}"
+
+        def add_ref(fig, **kw):
+            if ref is not None and len(ref):
+                fig.add_trace(go.Scatter(x=ref.received_at.dt.tz_convert(TZ), y=ref.value, name=ref_name,
+                                         mode="lines+markers", marker=dict(size=4),
+                                         line=dict(color="gray", dash="dash", width=1.5)), **kw)
+
+        if mode == "together":
+            fig = go.Figure()
+            for dev in sel:
+                fig.add_trace(trace(df[df.device_id == dev], dev, colors[dev], hourly, metric))
+            add_ref(fig)
+            fig.update_xaxes(rangeslider_visible=True)
+            fig.update_yaxes(title_text=f"{label} [{unit}]")
+            style(fig, theme, 560)
+        else:
+            fig = make_subplots(rows=len(sel), cols=1, shared_xaxes=True, subplot_titles=sel,
+                                vertical_spacing=0.07)
+            for i, dev in enumerate(sel, 1):
+                fig.add_trace(trace(df[df.device_id == dev], dev, colors[dev], hourly, metric), row=i, col=1)
+                add_ref(fig, row=i, col=1)
+            for t in fig.data[1:]:
+                if t.name and t.name.startswith("IMGW"):
+                    t.showlegend = t is fig.data[[x.name for x in fig.data].index(t.name)]
+            fig.update_yaxes(title_text=unit)
+            style(fig, theme, max(320, 230 * len(sel)))
+        return dbc.Card(dbc.CardBody(dcc.Graph(figure=fig, config={"displaylogo": False})))
+
+    # ---------- Łącze radiowe ----------
+    def radio(theme, rng, sel, colors):
+        if not sel:
+            return dbc.Alert("Wybierz co najmniej jeden czujnik.", color="info")
+        df = q("""SELECT device_id, received_at, rssi, snr FROM rx
+                  JOIN uplinks USING (device_id, session_id, f_cnt) ORDER BY 2""")
+        df = trim(df[df.device_id.isin(sel)], rng)
+        if df.empty:
+            return dbc.Alert("Brak danych w wybranym zakresie.", color="info")
+        gws = ", ".join(q("SELECT DISTINCT gateway_id FROM rx").gateway_id)
+        df["czas"] = df.received_at.dt.tz_convert(TZ)
+        rows = [html.P(f"Bramka: {gws}. Linie to mediana kroczą z 6 ostatnich ramek.",
+                       className="text-body-secondary")]
+        for col, title in (("rssi", "RSSI [dBm]"), ("snr", "SNR [dB]")):
+            df[col + "_m"] = df.groupby("device_id")[col].transform(lambda s: s.rolling(6, min_periods=1).median())
+            line = px.line(df, x="czas", y=col + "_m", color="device_id", color_discrete_map=colors,
+                           labels={col + "_m": title, "device_id": "", "czas": ""}, title=title)
+            box = px.box(df, x="device_id", y=col, color="device_id", color_discrete_map=colors,
+                         labels={col: title, "device_id": ""}).update_layout(showlegend=False)
+            rows.append(dbc.Row([
+                dbc.Col(dbc.Card(dbc.CardBody(dcc.Graph(figure=style(line, theme, 360)))), md=8, className="mb-3"),
+                dbc.Col(dbc.Card(dbc.CardBody(dcc.Graph(figure=style(box, theme, 360).update_layout(hovermode="closest")))),
+                        md=4, className="mb-3")]))
+        return rows
+
+    # ---------- Układ i wywołania ----------
     def layout():
-        devices = q("SELECT DISTINCT device_id FROM uplinks ORDER BY 1").device_id.tolist()
-        stations = q("SELECT DISTINCT station_id FROM imgw ORDER BY 1").station_id.tolist()
-        return html.Div(style={"maxWidth": "1100px", "margin": "auto", "fontFamily": "sans-serif"}, children=[
-            html.H2("Sieć LoRaWAN: pulpit"),
-            html.Div(style={"display": "flex", "gap": "12px"}, children=[
-                dcc.Dropdown(devices, devices[0] if devices else None, id="device", clearable=False, style={"width": 240}),
-                dcc.Dropdown(id="metric", clearable=False, style={"width": 200}),
-                dcc.Dropdown(stations, stations[0] if stations else None, id="station", placeholder="Stacja IMGW", style={"width": 200}),
-                dcc.RadioItems(RANGES, "168", id="range", inline=True)]),
-            html.H3("Pomiar czujnika i dane IMGW"), dcc.Graph(id="ts"),
-            html.H3("Stan węzłów"), nodes_table(),
-            html.H3("Łącze radiowe (według bramki)"), dcc.Graph(id="rssi"), dcc.Graph(id="snr")])
+        devs = all_devices()
+        controls = dbc.Card(dbc.CardBody([
+            html.Div(id="ts-controls", className="d-flex flex-wrap gap-3 mb-2", children=[
+                btns("metric", [(v[0], k) for k, v in METRICS.items()], "temperature"),
+                btns("mode", [("Razem", "together"), ("Osobno", "separate")], "together"),
+                dbc.Switch(id="hourly", label="Średnia godzinowa", value=False)]),
+            html.Div(className="d-flex flex-wrap gap-3", children=[
+                btns("range", RANGES, "168"),
+                btns("devices", [(d, d) for d in devs], devs, multi=True, wrap=True)])]),
+            className="mb-3")
+        return dbc.Container(fluid=True, className="py-3", style={"maxWidth": "1300px"}, children=[
+            dbc.Row([dbc.Col(html.H3("Sieć LoRaWAN: pulpit")),
+                     dbc.Col(dbc.Button(id="theme-btn", color="secondary", outline=True, size="sm"),
+                             width="auto")], align="center", className="mb-2"),
+            dbc.Tabs(id="tab", active_tab="overview", className="mb-3", children=[
+                dbc.Tab(label="Przegląd", tab_id="overview"),
+                dbc.Tab(label="Szeregi czasowe", tab_id="series"),
+                dbc.Tab(label="Łącze radiowe", tab_id="radio")]),
+            html.Div(controls, id="controls"),
+            dcc.Loading(html.Div(id="content"), type="dot"),
+            dcc.Store(id="theme", storage_type="local", data="light")])
 
     app.layout = layout
 
-    @app.callback(Output("metric", "options"), Output("metric", "value"), Input("device", "value"))
-    def metrics(device):
-        names = q("SELECT DISTINCT name FROM measurements WHERE device_id=:d ORDER BY 1", d=device).name.tolist()
-        default = next((n for n in ("temperature", "air_temperature", "battery") if n in names), None)
-        return names, default or (names[0] if names else None)
+    @app.callback(Output("theme", "data"), Input("theme-btn", "n_clicks"),
+                  State("theme", "data"), prevent_initial_call=True)
+    def flip(_, theme):
+        return "dark" if theme == "light" else "light"
 
-    @app.callback(Output("ts", "figure"), Input("device", "value"), Input("metric", "value"),
-                  Input("station", "value"), Input("range", "value"))
-    def series(device, metric, station, rng):
-        fig = go.Figure()
-        df = trim(q("SELECT received_at, value FROM measurements WHERE device_id=:d AND name=:n ORDER BY 1",
-                    d=device, n=metric), "received_at", rng)
-        fig.add_scatter(x=df.received_at, y=df.value, mode="lines", name=f"{device}: {metric}")
-        if metric in REF and station:
-            ref = trim(q("SELECT measured_at, temperature, humidity FROM imgw WHERE station_id=:s ORDER BY 1",
-                         s=station), "measured_at", rng)
-            fig.add_scatter(x=ref.measured_at, y=ref[REF[metric]], mode="lines+markers",
-                            name=f"IMGW {station}: {REF[metric]}")
-        return fig.update_layout(margin=dict(t=20), hovermode="x unified")
+    app.clientside_callback(
+        """function(t){document.documentElement.setAttribute('data-bs-theme', t);
+           return t === 'dark' ? '☀ Jasny motyw' : '☾ Ciemny motyw';}""",
+        Output("theme-btn", "children"), Input("theme", "data"))
 
-    @app.callback(Output("rssi", "figure"), Output("snr", "figure"),
-                  Input("device", "value"), Input("range", "value"))
-    def radio(device, rng):
-        df = trim(q("""SELECT received_at, gateway_id, rssi, snr FROM rx
-                       JOIN uplinks USING (device_id, session_id, f_cnt)
-                       WHERE device_id=:d ORDER BY 1""", d=device), "received_at", rng)
-        return [px.scatter(df, x="received_at", y=c, color="gateway_id", title=t)
-                for c, t in (("rssi", "RSSI [dBm]"), ("snr", "SNR [dB]"))]
+    @app.callback(Output("content", "children"), Output("controls", "style"),
+                  Output("ts-controls", "style"), Input("tab", "active_tab"), Input("theme", "data"),
+                  Input("range", "value"), Input("metric", "value"), Input("mode", "value"),
+                  Input("hourly", "value"), Input("devices", "value"))
+    def content(tab, theme, rng, metric, mode, hourly, sel):
+        colors = {d: PALETTE[i % len(PALETTE)] for i, d in enumerate(all_devices())}
+        sel = [d for d in all_devices() if d in (sel or [])]
+        hide, show = {"display": "none"}, {}
+        if tab == "overview":
+            return overview(), hide, hide
+        if tab == "series":
+            return series(theme, rng, metric, mode, hourly, sel, colors), show, {}
+        return radio(theme, rng, sel, colors), show, hide

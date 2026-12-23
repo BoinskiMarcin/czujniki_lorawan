@@ -41,3 +41,11 @@ Sprawdzaj to przez pierwsze dni. W razie błędów zajrzyj do Logs w Renderze.
 ## Uruchomienie lokalne (opcjonalnie, baza SQLite)
     pip install -r requirements.txt
     WEBHOOK_TOKEN=test flask --app app run
+
+## Pulpit
+Adres główny usługi. Zakładki: Przegląd, Szeregi czasowe, Łącze radiowe; przycisk w rogu
+przełącza motyw jasny/ciemny (wybór zapamiętuje przeglądarka). Czas na wykresach jest lokalny
+(Europe/Warsaw), w bazie UTC. Urządzenia z listy `HIDDEN` w `dashboard.py` są zbierane, ale nie pokazywane.
+
+Uwaga: stacja IMGW (Toruń) leży około 50 km od bramki, więc to tło pogodowe, nie dokładna referencja.
+Bateria to procent z `last_battery_percentage` TTN (urządzenia nie podają napięcia).
