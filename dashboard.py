@@ -1,5 +1,6 @@
 """Pulpit Dash + Bootstrap: przegląd, szeregi czasowe, łącze radiowe; motyw jasny/ciemny."""
 import dash_bootstrap_components as dbc
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -7,6 +8,14 @@ from dash import Dash, Input, Output, State, dcc, html
 from plotly.subplots import make_subplots
 from sqlalchemy import text
 
+ANOM_DEVICE = "milesight-temp-4"
+TRAIN_END = pd.Timestamp("2026-12-23", tz="Europe/Warsaw")        # próg wyznaczony z danych sprzed tej daty
+EXCL = (pd.Timestamp("2026-12-17 10:00", tz="Europe/Warsaw"), pd.Timestamp("2026-12-17 16:00", tz="Europe/Warsaw"))
+# wyniki z model_anomalie.py (test, 30 losowań anomalii wstrzykniętych; dane rzeczywiste: okres testowy)
+MODELS = [("Isolation Forest", "0,65 ± 0,08", "0,71", "0,69", "0,90", "9,1% (1,6/dobę)", "22/22, −60 min"),
+          ("Isolation Forest bez poziomów", "0,64 ± 0,08", "0,69", "0,57", "1,73", "8,5% (2,5/dobę)", "22/22, −60 min"),
+          ("Mediana + MAD (ta zakładka)", "0,61 ± 0,16", "0,52", "0,90", "0,18", "3,7% (0,3/dobę)", "13/22, +40 min"),
+          ("Próg stały (model naiwny)", "0,55 ± 0,10", "0,46", "0,86", "0,21", "3,9% (0,3/dobę)", "14/22, +50 min")]
 HIDDEN = {"sensecap-tracker"}  # zbieramy, ale nie pokazujemy
 TZ = "Europe/Warsaw"
 METRICS = {"temperature": ("Temperatura", "°C"), "humidity": ("Wilgotność", "%"),
@@ -192,6 +201,55 @@ def init(server, engine):
                         md=4, className="mb-3")]))
         return rows
 
+    # ---------- Anomalie ----------
+    def robust(x, floor):  # przyczynowy odporny z-score: mediana i MAD z poprzednich 6 h
+        med = x.rolling(36, min_periods=12).median().shift(1)
+        scale = ((x - med).abs().rolling(36, min_periods=12).median() * 1.4826).shift(1)
+        return (x - med).abs() / np.maximum(scale, floor)
+
+    def anom_fig(a, b, sc, p, flag, thr, theme):
+        s = (sc.index >= a) & (sc.index <= b)
+        t, fl = sc.index[s].tz_convert(TZ), s & flag.values
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.6, .4], vertical_spacing=.06)
+        fig.add_scatter(x=t, y=p.temperature[s], name="T [°C]", line=dict(color="#1f77b4", width=1.5), row=1, col=1)
+        fig.add_scatter(x=sc.index[fl].tz_convert(TZ), y=p.temperature[fl], mode="markers", name="alarm",
+                        marker=dict(color="red", size=6), row=1, col=1)
+        fig.add_scatter(x=t, y=sc[s], name="wynik MAD", line=dict(color="gray", width=1.2), row=2, col=1)
+        fig.add_hline(y=thr, line_dash="dash", line_color="red", row=2, col=1)
+        fig.update_yaxes(title_text="T [°C]", row=1, col=1).update_yaxes(title_text="wynik", row=2, col=1)
+        return dcc.Graph(figure=style(fig, theme, 520), config={"displaylogo": False})
+
+    def anomalies(theme):
+        m = q("SELECT received_at, name, value FROM measurements WHERE device_id=:d "
+              "AND name IN ('temperature','humidity')", d=ANOM_DEVICE)
+        if m.empty:
+            return dbc.Alert("Brak danych czujnika.", color="info")
+        p = m.pivot_table(index="received_at", columns="name", values="value").resample("10min").mean().interpolate(limit=3)
+        sc = np.maximum(robust(p.temperature, .15), robust(p.humidity, 1.0))
+        train = sc[(sc.index < TRAIN_END) & ~((sc.index >= EXCL[0]) & (sc.index <= EXCL[1]))].dropna()
+        thr = train.quantile(0.95)
+        flag = sc > thr
+        last = sc.dropna().index[-1]
+        day = flag[flag.index > last - pd.Timedelta(hours=24)]
+        n24 = int((day & ~day.shift(fill_value=False)).sum())
+        cards = dbc.Row([
+            card("Stan czujnika 4", "ALARM" if flag[last] else "OK", f"ostatni odczyt {last.tz_convert(TZ):%d.%m %H:%M}"),
+            card("Epizody alarmu (24 h)", str(n24)),
+            card("Próg wyniku", f"{thr:.1f}", "kwantyl 0,95 z danych do 23.12"),
+            card("Detektor", "Mediana + MAD", "okno 6 h, T i RH")])
+        head = html.Thead(html.Tr([html.Th(h) for h in ("Detektor", "F1 (test)", "Czułość", "Precyzja epizodów",
+                                                         "Fałszywe epizody/dobę", "Alarmy, dane rzeczywiste (test)", "Zdarzenie 17.12")]))
+        table = dbc.Table([head, html.Tbody([html.Tr([html.Td(c) for c in r]) for r in MODELS])],
+                          responsive=True, hover=True, className="mb-0 align-middle")
+        return [cards,
+                dbc.Card(dbc.CardBody([html.H5("Ostatnie 7 dni"), anom_fig(last - pd.Timedelta(days=7), last, sc, p, flag, thr, theme)]), className="mb-3"),
+                dbc.Card(dbc.CardBody([html.H5("Zdarzenie rzeczywiste 17.12"),
+                                       anom_fig(pd.Timestamp("2026-12-17 02:00", tz=TZ), pd.Timestamp("2026-12-18 02:00", tz=TZ), sc, p, flag, thr, theme)]), className="mb-3"),
+                dbc.Card(dbc.CardBody([html.H5("Porównanie detektorów"), table,
+                                       html.P("Różnice F1 między trzema pierwszymi detektorami nie są istotne statystycznie. "
+                                              "Wyniki: model_anomalie.py (podział chronologiczny 60/20/20, anomalie wstrzyknięte).",
+                                              className="text-body-secondary small mt-2 mb-0")]))]
+
     # ---------- Układ i wywołania ----------
     def layout():
         devs = all_devices()
@@ -211,7 +269,8 @@ def init(server, engine):
             dbc.Tabs(id="tab", active_tab="overview", className="mb-3", children=[
                 dbc.Tab(label="Przegląd", tab_id="overview"),
                 dbc.Tab(label="Szeregi czasowe", tab_id="series"),
-                dbc.Tab(label="Łącze radiowe", tab_id="radio")]),
+                dbc.Tab(label="Łącze radiowe", tab_id="radio"),
+                dbc.Tab(label="Anomalie", tab_id="anomalies")]),
             html.Div(controls, id="controls"),
             dcc.Loading(html.Div(id="content"), type="dot"),
             dcc.Store(id="theme", storage_type="local", data="light")])
@@ -238,6 +297,8 @@ def init(server, engine):
         hide, show = {"display": "none"}, {}
         if tab == "overview":
             return overview(), hide, hide
+        if tab == "anomalies":
+            return anomalies(theme), hide, hide
         if tab == "series":
             return series(theme, rng, metric, mode, hourly, sel, colors), show, {}
         return radio(theme, rng, sel, colors), show, hide

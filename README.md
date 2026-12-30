@@ -49,3 +49,7 @@ przełącza motyw jasny/ciemny (wybór zapamiętuje przeglądarka). Czas na wykr
 
 Uwaga: stacja IMGW (Toruń) leży około 50 km od bramki, więc to tło pogodowe, nie dokładna referencja.
 Bateria to procent z `last_battery_percentage` TTN (urządzenia nie podają napięcia).
+
+## Zakładka „Anomalie”
+Detektor mediana + MAD (okno 6 h, temperatura i wilgotność) na czujniku `milesight-temp-4`; próg to kwantyl 0,95
+wyniku z danych sprzed 23.12, bez okna 17.12 10:00–16:00. Tabela porównawcza pochodzi z `model_anomalie.py`.
